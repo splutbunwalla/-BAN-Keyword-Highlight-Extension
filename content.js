@@ -17,7 +17,9 @@
     let lastDingTime = 0;
     let lastAlarmTime = 0;
     const DING_COOLDOWN = 1500; // ms, prevents spam
-    let isMuted = false;
+	let isMuted = false;
+	let lastAudioWarnTime = 0;
+	const AUDIO_WARN_COOLDOWN = 30000; // ms
     let didBootstrap = false;
     let compiledRegex = null;
 	let matrixInterval = null;
@@ -38,8 +40,94 @@
         return sid || null;
     };
 	
-    const AudioContext = window.AudioContext || window.webkitAudioContext;
-    let audioCtx = null;
+	const AudioContext = window.AudioContext || window.webkitAudioContext;
+	let audioCtx = null;
+
+	const updateAudioUI = () => {
+		const el = document.getElementById('hh-audio-status');
+		if (!el) return;
+
+		if (isMuted) {
+			el.textContent = '🔇 Muted';
+			el.title = 'Alert sounds are muted in extension settings';
+			el.style.background = 'rgba(255, 255, 255, 0.08)';
+			el.style.color = '#999';
+			el.style.border = '1px solid #444';
+			el.style.cursor = 'default';
+		} else if (!audioCtx || audioCtx.state !== 'running') {
+			el.textContent = '🔇 Click for Audio';
+			el.title = 'Browser blocked autoplay — click here or inside the log to enable alert sounds';
+			el.style.background = 'rgba(255, 188, 0, 0.18)';
+			el.style.color = '#ffbc00';
+			el.style.border = '1px solid #ffbc00';
+			el.style.cursor = 'pointer';
+		} else {
+			el.textContent = '🔊 Audio On';
+			el.title = 'Alert audio active (click to test sound)';
+			el.style.background = 'rgba(0, 255, 136, 0.15)';
+			el.style.color = '#00ff88';
+			el.style.border = '1px solid #00ff88';
+			el.style.cursor = 'pointer';
+		}
+	};
+
+	const attachAudioUnlockListeners = () => {
+		document.addEventListener('pointerdown', primeAudio, true);
+		document.addEventListener('click', primeAudio, true);
+		document.addEventListener('keydown', primeAudio, true);
+	};
+
+	const detachAudioUnlockListeners = () => {
+		document.removeEventListener('pointerdown', primeAudio, true);
+		document.removeEventListener('click', primeAudio, true);
+		document.removeEventListener('keydown', primeAudio, true);
+	};
+
+	const primeAudio = async () => {
+		if (!AudioContext) return;
+
+		try {
+			if (!audioCtx) {
+				audioCtx = new AudioContext();
+				audioCtx.onstatechange = () => {
+					updateAudioUI();
+					if (audioCtx && audioCtx.state !== 'running') {
+						attachAudioUnlockListeners();
+					}
+				};
+			}
+
+			if (audioCtx.state === 'suspended') {
+				await audioCtx.resume();
+			}
+
+			updateAudioUI();
+
+			if (audioCtx.state === 'running') {
+				detachAudioUnlockListeners();
+			}
+		} catch (e) {
+			// Keep listeners attached until a valid user gesture unlocks audio
+		}
+	};
+
+	const ensureAudioReady = () => {
+		if (audioCtx && audioCtx.state === 'suspended') {
+			audioCtx.resume().then(updateAudioUI).catch(() => {});
+		}
+
+		if (!audioCtx || audioCtx.state !== 'running') {
+			updateAudioUI();
+			const now = Date.now();
+			if (now - lastAudioWarnTime > AUDIO_WARN_COOLDOWN) {
+				lastAudioWarnTime = now;
+				showToast('Alert triggered — click the console log to enable audio');
+			}
+			return false;
+		}
+
+		return true;
+	};
 
     const getKeywordText = k => typeof k === 'string' ? k : k.text;
 
@@ -919,12 +1007,39 @@ const updateHeartbeat = () => {
         const infoGroup = document.createElement('div');
         infoGroup.className = 'hh-info-group';
         infoGroup.innerHTML = DOMPurify.sanitize(`
-    <div id="hh-race-status" class="hh-status-tag" title="${getI18nMsg("race_title")}">${getI18nMsg("race_none")}</div>
-    <div id="hh-track-name" class="hh-track-display" title="${getI18nMsg("race_track_title")}">${getI18nMsg("waiting_for_track")}</div>
-  `);
+			<div id="hh-race-status" class="hh-status-tag" title="${getI18nMsg("race_title")}">${getI18nMsg("race_none")}</div>
+			<div id="hh-track-name" class="hh-track-display" title="${getI18nMsg("race_track_title")}">${getI18nMsg("waiting_for_track")}</div>
+		  `);
 
-        updateRaceUI(isRacing);
+		updateRaceUI(isRacing);
         toolbar.appendChild(infoGroup);
+
+        const audioStatusEl = document.createElement('div');
+        audioStatusEl.id = 'hh-audio-status';
+        audioStatusEl.className = 'hh-status-tag';
+        Object.assign(audioStatusEl.style, {
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '5px',
+            padding: '6px 10px',
+            borderRadius: '6px',
+            fontSize: '11px',
+            fontWeight: '600',
+            whiteSpace: 'nowrap',
+            alignSelf: 'center'
+        });
+        audioStatusEl.onclick = async (e) => {
+            e.stopPropagation();
+            await primeAudio();
+            if (!isMuted && audioCtx && audioCtx.state === 'running') {
+                lastDingTime = 0;
+                playDing();
+            }
+        };
+
+        updateAudioUI();
+        toolbar.appendChild(audioStatusEl);
+		
 
 		const msgSubmenu = document.createElement('div');
         msgSubmenu.id = 'hh-toolbar-msg-submenu';
@@ -1631,9 +1746,8 @@ const updateHeartbeat = () => {
     };
 
     const playDing = () => {
-		if (!isEnabled) return;
-        if (isMuted) return;
-        if (!audioCtx || audioCtx.state !== 'running') return;
+		if (!isEnabled || isMuted) return;
+        if (!ensureAudioReady()) return;
 
         const now = Date.now();
         if (now - lastDingTime < DING_COOLDOWN) return;
@@ -1657,13 +1771,11 @@ const updateHeartbeat = () => {
     };
 
     const playAlarm = () => {
-        if (!isEnabled) return;
-        if (isMuted) return;
-        if (!audioCtx || audioCtx.state !== 'running') return;
+		if (!isEnabled || isMuted) return;
+        if (!ensureAudioReady()) return;
 
         const now = Date.now();
         if (now - lastAlarmTime < DING_COOLDOWN) return;
-
         lastAlarmTime = now;
         const osc1 = audioCtx.createOscillator();
         const osc2 = audioCtx.createOscillator();
@@ -1893,9 +2005,10 @@ const updateHeartbeat = () => {
             KEYWORDS = msg.keywords || KEYWORDS;
             SECONDARYWORDS = msg.secondarykeywords || SECONDARYWORDS;
         }
-        if (msg.action === "muteAll") {
-            isMuted = msg.value;
-        }
+		if (msg.action === "muteAll") {
+			isMuted = msg.value === true;
+			updateAudioUI();
+		}
 		if (msg.action === "update") {
 			if (msg.settings && msg.settings.preferredLanguage) {
 				initLocalization(msg.settings.preferredLanguage).then(() => {
@@ -2286,87 +2399,75 @@ const updateHeartbeat = () => {
         actionMenu.style.visibility = 'visible';
     }, true);
 
-// Global right-click listener for the Console Window
-document.addEventListener('contextmenu', (e) => {
-	if (!isEnabled) return;
+	// Global right-click listener for the Console Window
+	document.addEventListener('contextmenu', (e) => {
+		if (!isEnabled) return;
 
-	if (e.target.closest('#hh-ui-wrapper, .hh-action-menu, .hh-chat-view, .hh-mod-view, .hh-toast')) return;
+		if (e.target.closest('#hh-ui-wrapper, .hh-action-menu, .hh-chat-view, .hh-mod-view, .hh-toast')) return;
 
-    if (e.target.closest('.hh-idhighlight')) return;
+		if (e.target.closest('.hh-idhighlight')) return;
 
-    if (e.target.closest('.hh-mod-line')) return;
+		if (e.target.closest('.hh-mod-line')) return;
 
-    const isLogContext = window.location.href.includes("StreamFile.aspx") ||
-                         window.location.href.includes("Proxy.ashx") ||
-                         e.target.closest('pre, #ConsoleOutput, #consoleOutput, .log-container') ||
-                         document.body; 
-    if (isLogContext) {
-		e.preventDefault();
-        e.stopPropagation();
-		const line = e.target.closest('tr, div, p');
-		const selectedText = window.getSelection().toString().trim();
-        const textToTranslate = selectedText || line.innerText;
+		const isLogContext = window.location.href.includes("StreamFile.aspx") ||
+							 window.location.href.includes("Proxy.ashx") ||
+							 e.target.closest('pre, #ConsoleOutput, #consoleOutput, .log-container') ||
+							 document.body; 
+		if (isLogContext) {
+			e.preventDefault();
+			e.stopPropagation();
+			const line = e.target.closest('tr, div, p');
+			const selectedText = window.getSelection().toString().trim();
+			const textToTranslate = selectedText || line.innerText;
 
-        if (textToTranslate && textToTranslate.length > 1) {
-            let tip = document.getElementById('hh-console-translation-tip');
-            if (!tip) {
-                tip = document.createElement('div');
-                tip.id = 'hh-console-translation-tip';
-				tip.style.cssText = `
-                    position: absolute; 
-                    color: #00ff88; 
-                    background: rgba(10, 10, 10, 0.95); 
-                    padding: 10px; 
-                    border-radius: 6px; 
-                    font-size: 13px; 
-                    z-index: 2147483647; 
-                    display: none; 
-                    border: 1px solid #00ff88; 
-                    max-width: 450px; 
-                    min-width: 150px;
-                    max-height: 300px;
-                    overflow-y: auto;
-                    white-space: pre-wrap; 
-                    word-wrap: break-word;
-                    font-style: italic; 
-                    box-shadow: 0 4px 15px rgba(0,0,0,0.8);
-                    pointer-events: auto;
-                `;
-                document.body.appendChild(tip);
-            }
-            const scrollY = window.scrollY;
-            const viewportHeight = window.innerHeight;
-            
-            let topPos = e.pageY + 15;
-            let leftPos = e.pageX + 5;
+			if (textToTranslate && textToTranslate.length > 1) {
+				let tip = document.getElementById('hh-console-translation-tip');
+				if (!tip) {
+					tip = document.createElement('div');
+					tip.id = 'hh-console-translation-tip';
+					tip.style.cssText = `
+						position: absolute; 
+						color: #00ff88; 
+						background: rgba(10, 10, 10, 0.95); 
+						padding: 10px; 
+						border-radius: 6px; 
+						font-size: 13px; 
+						z-index: 2147483647; 
+						display: none; 
+						border: 1px solid #00ff88; 
+						max-width: 450px; 
+						min-width: 150px;
+						max-height: 300px;
+						overflow-y: auto;
+						white-space: pre-wrap; 
+						word-wrap: break-word;
+						font-style: italic; 
+						box-shadow: 0 4px 15px rgba(0,0,0,0.8);
+						pointer-events: auto;
+					`;
+					document.body.appendChild(tip);
+				}
+				const scrollY = window.scrollY;
+				const viewportHeight = window.innerHeight;
+				
+				let topPos = e.pageY + 15;
+				let leftPos = e.pageX + 5;
 
-            if (e.clientY + 200 > viewportHeight) { 
-                topPos = e.pageY - 150; 
-            }
+				if (e.clientY + 200 > viewportHeight) { 
+					topPos = e.pageY - 150; 
+				}
 
-            if (e.clientX + 450 > window.innerWidth) {
-                leftPos = e.pageX - 400;
-            }
+				if (e.clientX + 450 > window.innerWidth) {
+					leftPos = e.pageX - 400;
+				}
 
-            tip.style.left = `${leftPos}px`;
-            tip.style.top = `${topPos}px`;
-            showTranslationMenu(e, textToTranslate, tip);
-        }
-    }
-}, true);
+				tip.style.left = `${leftPos}px`;
+				tip.style.top = `${topPos}px`;
+				showTranslationMenu(e, textToTranslate, tip);
+			}
+		}
+	}, true);
 
-    const primeAudio = () => {
-        if (!AudioContext || audioCtx) return;
-
-        audioCtx = new AudioContext();
-
-        if (audioCtx.state === 'suspended') {
-            audioCtx.resume();
-        }
-
-        document.removeEventListener('pointerdown', primeAudio, true);
-        document.removeEventListener('click', primeAudio, true);
-    };
 
     document.addEventListener('pointerdown', primeAudio, true);
     document.addEventListener('click', primeAudio, true);
@@ -2403,9 +2504,10 @@ document.addEventListener('contextmenu', (e) => {
                     return;
                 }
 
-                if (changes.muteAll) {
-                    isMuted = changes.muteAll.newValue;
-                }
+				if (changes.muteAll) {
+					isMuted = changes.muteAll.newValue === true;
+					updateAudioUI();
+				}
 
                 KEYWORDS = data.keywords || [];
                 SECONDARYWORDS = data.secondarykeywords || [];
@@ -2496,8 +2598,8 @@ document.addEventListener('contextmenu', (e) => {
             KEYWORDS = sync.keywords || [];
             SECONDARYWORDS = sync.secondarykeywords || [];
             MESSAGES = sync.messages || [];
-            isMuted = sync.muteAll !== false;
-
+			isMuted = sync.muteAll === true;
+		   
             if (!isLogFrame || !isEnabled) {
                 isInitializing = false;
                 return;

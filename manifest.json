@@ -3,11 +3,10 @@
   "default_locale": "en",
   "name": "__MSG_extension_name__",
   "description": "__MSG_extension_description__",
-  "version": "1.95",
+  "version": "1.96",
   "permissions": [
     "storage",
-    "clipboardWrite",
-	"tabs"
+    "clipboardWrite"
   ],
   "host_permissions": [
     "https://gamepanel.hosthavoc.com/Aspx/Interface/*",
